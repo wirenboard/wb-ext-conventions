@@ -1,232 +1,243 @@
-# wb-ext-conventions
+# Нейтральное описание устройств Wiren Board
 
-> **Внимание:** Это черновик конвенции. Она ещё не принята официально и может существенно измениться.
+Конвенция описывает устройство Wiren Board **один раз** в нейтральных терминах — и оно попадает
+в разные умные дома (Home Assistant, Apple Home, Matter-экосистемы, облачные ассистенты) через
+адаптеры, без ручной привязки к каждой цели отдельно.
 
-**Универсальный слой абстракции устройств для Wiren Board**
+Вход — обычный WB MQTT (`/devices/<id>/controls/<control>` + `/meta`). Ядро **не заменяет**
+WB-конвенцию, а надстраивает над ней смысловой слой.
 
-## Проблема
+> Не заменяет существующие мосты (WB→HA discovery, SprutHub→HomeKit) там, где они уже
+> работают; ядро окупается ради облаков РФ и единого описания на все цели сразу.
 
-Wiren Board представляет устройства как плоские MQTT-контролы — отдельные топики с единственным значением. Внешние платформы (Home Assistant, HomeKit, Яндекс Алиса) работают с составными сущностями: термостат = температура + уставка + режим + нагрев.
+## Идея
 
-Нет стандартного способа объявить, что набор контролов из разных модулей образует одно устройство.
+- **Нейтральное ядро** (модель + словарь ролей) + **адаптеры** к целям.
+- Значения в ядре нейтральны (не под конкретную цель): кодировку под цель делает адаптер.
+- Ядро — тонкий переводчик и зеркало, **не владелец логики**: поведение приборов оно отражает,
+  а не создаёт.
 
-## Решение
+## Модель: устройство → сервис → свойство
 
-Каноническая модель устройств — платформонезависимое промежуточное представление:
+Три уровня, как у Apple (Accessory → Service → Characteristic) и Matter (Node → Endpoint → Cluster).
 
 ```
-MQTT-контролы WB
-       │
-       ▼
-  Discovery Engine ← профили + fallback (+ конфигурация)
-       │
-       ▼
-  Канонические устройства (DeviceType + Capabilities + Properties)
-       │
-       ├──► Адаптер Home Assistant
-       ├──► Адаптер HomeKit
-       └──► Адаптер Яндекс Алисы
+device                # контейнер/модуль
+  uid                 # стабильный ключ (не имя) — по нему цепляются адаптеры
+  name                # { ru, en }
+  description         # свободная заметка оператора (опц.)
+  aliases             # синонимы для голоса { ru: […], en: […] } (опц.)
+  area                # uid комнаты (опц.)
+  model_info          # manufacturer/model/serial/firmware (опц.)
+  services[]          # одна или несколько типизированных единиц
+service               # типизированная единица (лампа, датчик, реле)
+  sid                 # стабильный ключ
+  name                # { ru, en }
+  description         # заметка (опц.)
+  aliases             # синонимы для голоса (опц.)
+  type                # из каталога — тип живёт здесь
+  properties[]
+property
+  pid                 # стабильный ключ
+  role                # смысл (on_off, temperature, brightness…) — из словаря
+  kind                # вид роли (см. ниже)
+  value_type          # bool / number / string / color
+  access              # read | readwrite
+  unit                # единица (опц.)
+  range               # { min, max, step } (опц.)
+  name                # человекочитаемый ярлык (опц., без алиасов)
+  binding             # привязка к WB-топику (см. ниже)
 ```
 
-Два компонента конвенции:
+Один модуль держит несколько сервисов: MSW = `temperature_sensor` + `humidity_sensor` + `co2_sensor`;
+6-канальное реле = 6 × `switch`, у каждого своё имя и алиасы («Свет на кухне», «Вытяжка»…).
+Ключи `uid`/`sid`/`pid` **стабильны** — переименование не ломает привязку.
 
-- **Типы устройств** — стандартные (switch, dimmer, thermostat и т.д.) + произвольные пользовательские типы
-- **Discovery Engine** — автоматическое обнаружение устройств
+## Роли и нейтральные значения
 
-## Типы устройств
+**Роль** — смысл свойства: `on_off`, `brightness`, `color`, `color_temperature`, `temperature`,
+`target_temperature`, `mode`, `position`, `contact`, `motion`, `illuminance`, `power`, `energy`,
+`press`, … Плюс универсальные (escape): `value` (число + единица), `text`.
 
-### Простые (один слот)
+Значения нейтральны: яркость `0–100 %`, цвет — оттенок+насыщенность, режим — словом (`heat`/`off`).
 
-| Тип | Категория | Слот | Тип данных | Описание |
-|-----|-----------|------|------------|----------|
-| `switch` | switch | on_off | bool | Выключатель |
-| `temperature_sensor` | sensor | temperature | float | Датчик температуры |
-| `humidity_sensor` | sensor | humidity | float | Датчик влажности |
-| `power_sensor` | sensor | power | float | Датчик мощности |
-| `voltage_sensor` | sensor | voltage | float | Датчик напряжения |
-| `illuminance_sensor` | sensor | illuminance | float | Датчик освещённости |
-| `binary_sensor` | sensor | state | bool | Бинарный датчик |
-| `contact_sensor` | sensor | contact | bool | Датчик открытия |
-| `motion_sensor` | sensor | motion | bool | Датчик движения |
-| `leak_sensor` | sensor | leak | bool | Датчик протечки |
+**Вид роли** (задаёт тип значения, доступ и как поступить с незнакомой ролью):
+`measurement` · `accumulation` · `binary_state` · `level` · `enumeration` · `color` · `event` ·
+`command` · `text`.
 
-### Составные (несколько слотов)
+## Каталог типов
 
-| Тип | Категория | Обязательные слоты | Опциональные слоты |
-|-----|-----------|-------------------|-------------------|
-| `dimmer` | light | brightness (float) | on_off (bool) |
-| `rgb_light` | light | on_off (bool), color (string) | brightness (float) |
-| `thermostat` | climate | current_temperature (float), target_temperature (float) | is_heating (bool), mode (enum), on_off (bool) |
-| `cover` | cover | position (float) | on_off (bool) |
+Базовый набор для жилого умного дома (промышленную автоматику, медиа, сложную энергетику не берём).
+Тип = набор обязательных и опциональных ролей. Обязательные зеркалят mandatory-кластеры цели
+(прежде всего Matter). К каждому типу прилагается машиночитаемый шаблон (один файл на тип).
 
-Слот `color` — строка в формате WB `"R;G;B"` (например, `"255;128;0"`).
+| Тип | Обязательно | Опционально |
+|---|---|---|
+| `switch`, `outlet` | `on_off` | — |
+| `light` | `on_off` | `brightness`, `color_temperature`, `color` (цвет/CT ⇒ `brightness`) |
+| `temperature_sensor` | `temperature` | — |
+| `humidity_sensor` | `humidity` | — |
+| `illuminance_sensor` | `illuminance` | — |
+| `co2_sensor` | `co2` | — |
+| `contact_sensor` | `contact` | — |
+| `motion_sensor` / `occupancy_sensor` | `motion` / `occupancy` | — |
+| `leak_sensor` / `smoke_sensor` | `leak` / `smoke` | — |
+| `power_sensor` / `energy_meter` | `power` / `energy` | — |
+| `button` | `press` | — |
+| `cover` | `position` | `on_off` |
 
-### Пользовательские типы
+**Свет — один тип `light`** (не четыре): возможности определяются тем, **что реально привязано**.
+Конкретный Matter device type (On/Off · Dimmable · CT · Extended) адаптер выводит сам.
 
-Произвольная строка в поле `type`, отличная от зарезервированных стандартных имён. Произвольный набор слотов. Адаптер сам решает, как транслировать, или игнорирует неизвестный тип.
+Приборы с саморегуляцией (`thermostat`, `air_conditioner`, `lock`) — только как **профиль реального
+устройства** (или готового контура на wb-rules), без синтеза логики. `generic_sensor` / `custom` —
+для того, что не лезет в стандартные типы.
 
-## Автоматическое обнаружение
+## Привязка к WB (`binding`)
 
-Большинство устройств обнаруживается без конфигурации. Discovery Engine использует два механизма:
-
-1. **Профили модулей** — для известных моделей WB. Профиль знает структуру модуля и собирает составные устройства (например, диммер = реле + канал яркости).
-2. **Per-control fallback** — для всего остального. Каждый оставшийся контрол становится отдельным устройством по таблице маппинга.
-
-Контрол, обработанный профилем, пропускается fallback-ом. Контролы модуля, не покрытые профилем, проваливаются в fallback.
-
-Для нестандартных случаев (кросс-модульные устройства, переопределение типов) предусмотрена [конфигурация](#конфигурация).
-
-### Профили модулей
-
-Профиль описывает, как модель устройства WB преобразуется в набор канонических устройств.
-
-#### Формат
+Свойство связывается с WB-топиком; при необходимости значение конвертируется через `transform`.
 
 ```yaml
-model: wb-mdm3                          # совпадает с префиксом MQTT-имени
-vendor: Wiren Board
-description: "3-канальный диммер"
-aliases:                                 # альтернативные модели (опционально)
-  - wb-mdm3-mini
-
-devices:
-  - name_template: "{module_title} Dimmer {n}"
-    type: dimmer
-    repeat: 3                            # n = 1..3
-    map:
-      on_off: "K{n}"
-      brightness: "Channel {n}"
+binding:
+  state: /devices/wb-led_42/controls/RGB Brightness        # чтение
+  command: /devices/wb-led_42/controls/RGB Brightness/on   # запись (для readwrite)
+  transform:
+    type: scale            # boolean | scale | enum | rgb_hs | convert
+    from:
+      min: 0
+      max: 255             # сырой WB-диапазон
+    to:
+      min: 0
+      max: 100             # нейтральная шкала
 ```
 
-Результат для MQTT-устройства `wb-mdm3_1` — 3 канонических устройства:
-- `WB-MDM3 Dimmer 1` (dimmer: K1 + Channel 1)
-- `WB-MDM3 Dimmer 2` (dimmer: K2 + Channel 2)
-- `WB-MDM3 Dimmer 3` (dimmer: K3 + Channel 3)
+`transform` почти всегда выводится автоматически по `type`/`units`/`enum`.
 
-#### Пример: WB-LED (режим RGB+W)
+## Обмен: ядро ↔ адаптер
+
+Две карты значений, не путать:
+
+- **WB ↔ ядро** — в конфиге, через `binding`/`transform`: сырое WB-значение конвертируется в
+  нейтральное (`"1"` ↔ `true`, `0–255` ↔ `0–100`). Конвертация — **один раз, при привязке**.
+- **ядро ↔ цель** — в адаптере: нейтральное значение кодируется под конкретную цель
+  (`true` → Matter bool; `heat` → код режима цели). У каждой цели своя карта.
+
+Запись идёт тем же путём наоборот: цель → ядро → WB (`/on`), факт возвращается из `/state`.
+
+## Автообнаружение из `/meta`
+
+Роль и параметры определяются по `/meta` контрола, а не угадываются:
+
+| поле `/meta` | что даёт |
+|---|---|
+| `type` | вид / кандидат роли |
+| `units` | единица + уточнение роли |
+| `readonly` | доступ (датчик или управление) |
+| `min`/`max`/`step` | диапазон / пересчёт шкалы |
+| `enum` | варианты для `enumeration` |
+| `error` | доступность устройства |
+
+Многозначное (`range`, `alarm`) уточняет оператор.
+
+### Диапазоны
+
+`min`/`max`/`step` живут на свойстве в `range`. Для фиксированных шкал (`brightness`, `position`)
+в `range` — нейтраль `0–100`, а сырые WB-границы уходят в `transform.scale.from`. Для
+девайс-зависимых (`color_temperature`, `target_temperature`) `range` берётся из `/meta`.
+Приоритет: правка оператора → `/meta` → дефолт роли.
+
+## Конфиг
+
+Один файл: комнаты + устройства.
 
 ```yaml
-model: wb-led
-vendor: Wiren Board
-description: "4-канальный LED-контроллер (режим RGB+W)"
+rooms:
+  - uid: room_kitchen
+    name:
+      ru: Кухня
+  - uid: room_living
+    name:
+      ru: Гостиная
 
 devices:
-  - name_template: "{module_title} RGB"
-    type: rgb_light
-    map:
-      on_off: "On"
-      color: "RGB Palette"
-      brightness: "RGB Brightness"
-  - name_template: "{module_title} White"
-    type: dimmer
-    map:
-      on_off: "On"
-      brightness: "Channel 4"
+  # многоканальный модуль: одинаковые сервисы, у каждого своё имя и алиасы
+  - uid: dev_kitchen_relay
+    name:
+      ru: Реле в щитке
+    area: room_kitchen
+    services:
+      - sid: svc_k1
+        type: switch
+        name:
+          ru: Свет на кухне
+        aliases:
+          ru:
+            - кухонный свет
+        properties:
+          - pid: p_k1
+            role: on_off
+            binding:
+              state: /devices/wb-mr6cu_50/controls/K1
+              command: /devices/wb-mr6cu_50/controls/K1/on
+              transform:
+                type: boolean
+
+  # один модуль MSW: разнотипные сервисы, все датчики — только на чтение
+  - uid: dev_msw_living
+    name:
+      ru: Датчик в гостиной
+    area: room_living
+    services:
+      - sid: svc_temp
+        type: temperature_sensor
+        name:
+          ru: Температура
+        properties:
+          - pid: p_temp
+            role: temperature
+            unit: deg C
+            access: read
+            binding:
+              state: /devices/wb-msw-v3_42/controls/Temperature
+      - sid: svc_hum
+        type: humidity_sensor
+        name:
+          ru: Влажность
+        properties:
+          - pid: p_hum
+            role: humidity
+            unit: "%"
+            access: read
+            binding:
+              state: /devices/wb-msw-v3_42/controls/Humidity
+      - sid: svc_co2
+        type: co2_sensor
+        name:
+          ru: CO2
+        properties:
+          - pid: p_co2
+            role: co2
+            unit: ppm
+            access: read
+            binding:
+              state: /devices/wb-msw-v3_42/controls/CO2
 ```
 
-Результат для MQTT-устройства `wb-led_1` — 2 канонических устройства:
-- `WB-LED RGB` (rgb_light: On + RGB Palette + RGB Brightness)
-- `WB-LED White` (dimmer: On + Channel 4)
+## Границы
 
-#### Поля профиля
+- **Поведение не синтезируем.** Контур регулирования живёт в приборе или в готовом wb-rules;
+  ядро его **оборачивает** профилем, но не создаёт.
+- **Запись** наследует WB (`/on` → команда, `/state` → факт), несколько писателей — «последний
+  победил», без арбитража в ядре.
 
-| Поле | Описание |
-|------|----------|
-| `model` | Идентификатор модели, kebab-case (например, `wb-mdm3`) |
-| `aliases` | Альтернативные модели с идентичной структурой |
-| `devices[].name_template` | Шаблон имени |
-| `devices[].type` | Тип канонического устройства |
-| `devices[].repeat` | Количество повторений (подставляет `{n}`) |
-| `devices[].control` / `map` | Один слот или маппинг слот → контрол |
+## Адаптеры
 
-Переменные шаблона: `{n}`, `{module_title}`, `{device_name}`, `{address}`.
+Собранное описание публикуется обратно как **виртуальное WB-устройство** (vdev) в MQTT, откуда его
+берут адаптеры:
 
-#### Извлечение модели
+- **Home Assistant** — через MQTT discovery (формат, дёшево).
+- **Matter-мост** — Apple/Google/Alexa/SmartThings одним мостом; нужен хаб экосистемы в сети,
+  набор типов ограничен поддержкой цели.
+- **Облачные ассистенты** (Яндекс/Сбер) — через их API, без хаба.
 
-MQTT-имена устройств WB следуют формату `<model>_<address>` (regex `^(.+)_(\d+)$`). При поиске профиля проверяются и `model`, и `aliases`. Если имя не соответствует шаблону, профили не применяются.
 
-### Per-control fallback
-
-Если контрол не покрыт профилем — один контрол = одно каноническое устройство.
-
-| Тип контрола WB | Единица | DeviceType |
-|-----------------|---------|------------|
-| `switch` | — | `switch` |
-| `range` | — | `dimmer` |
-| `temperature` | `°C` | `temperature_sensor` |
-| `rel_humidity` | `%` | `humidity_sensor` |
-| `power` | `W` | `power_sensor` |
-| `voltage` | `V` | `voltage_sensor` |
-| `lux` | `lx` | `illuminance_sensor` |
-
-Тип контрола берётся из метаданных MQTT (`.../meta/type`). Единица измерения уточняет маппинг для неоднозначных типов (например, `value`). Контролы, отсутствующие в таблице, игнорируются.
-
-### Исключения
-
-**Исключения** (`discovery.exclude`, `discovery.exclude_devices`) — контролы и целые MQTT-устройства, которые движок игнорирует.
-
-### Именование и идентификаторы
-
-| Источник | Формат имени | Формат ID |
-|----------|-------------|-----------|
-| Binding | `name` из конфига | slugify от `name` |
-| Профиль | `name_template` из профиля | `{device_name}_{slug(type)}_{n}` |
-| Fallback | `{device}/{control}` | `auto_{device}_{control}` |
-| Override | оригинал или `name` из override | оригинал (без изменений) |
-
-## Конфигурация
-
-Пустой конфиг `{}` валиден — всё обнаруживается автоматически. Конфигурация нужна, если требуется собрать устройство из контролов разных модулей или переопределить результат автоматического обнаружения.
-
-### Bindings
-
-**Binding** связывает контролы из произвольных MQTT-устройств в одно каноническое устройство. Используется для кросс-модульных составных устройств и пользовательских типов.
-
-Формат: `name`, `type` и `map` (слот → контрол WB). Для простых типов с одним слотом можно использовать `control` вместо `map`.
-
-Bindings имеют наивысший приоритет: контрол из binding не обрабатывается профилями и fallback. Контрол, указанный одновременно в `exclude` и в `bindings[]`, обрабатывается через binding.
-
-### Overrides
-
-**Override** изменяет тип и/или имя устройства, созданного через fallback. Формат: `control` (обязательно), `type` и/или `name` (опционально). Идентифицирует устройство по одному контролу, поэтому применяется только к fallback-устройствам.
-
-Overrides применяются после обнаружения — как пост-обработка.
-
-### Пример
-
-```json
-{
-  "bindings": [
-    {
-      "name": "Термостат гостиной",
-      "type": "thermostat",
-      "map": {
-        "current_temperature": "wb-msw-v3_1/Temperature",
-        "target_temperature": "thermostat_setpoints/living_room",
-        "is_heating": "wb-mr6cu_97/K1",
-        "mode": "thermostat_modes/living_room"
-      }
-    },
-    {
-      "name": "Телевизор гостиной",
-      "type": "tv",
-      "map": {
-        "power": "wb-mir_1/Power",
-        "volume_up": "wb-mir_1/Volume Up",
-        "volume_down": "wb-mir_1/Volume Down",
-        "mute": "wb-mir_1/Mute"
-      }
-    }
-  ],
-  "overrides": [
-    { "control": "wb-mr6cu_97/K3", "type": "cover", "name": "Шторы спальни" }
-  ],
-  "discovery": {
-    "enabled": true,
-    "exclude": ["wb-mr6cu_97/K5", "wb-mr6cu_97/K6"],
-    "exclude_devices": ["system"]
-  }
-}
-```
-
-При `discovery.enabled: false` автоматическое обнаружение (профили + fallback) отключается; работают только bindings.
